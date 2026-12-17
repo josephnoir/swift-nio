@@ -400,6 +400,12 @@ extension kevent {
         if filter == EVFILT_EXCEPT {
             self.fflags = CUnsignedInt(NOTE_LOWAT)
             self.data = Int.max
+            // rdar://53656794: Darwin clamps NOTE_LOWAT to the receive buffer size, so EVFILT_EXCEPT also fires
+            // (without EV_EOF) when the receive buffer is full. Level-triggered, that would make the EventLoop spin.
+            // Edge-triggered, it fires once and we ignore it. We only need EVFILT_EXCEPT for the EOF, which still fires.
+            if Int32(flags) & EV_ADD != 0 {
+                self.flags |= UInt16(EV_CLEAR)
+            }
         } else {
             self.fflags = 0
             self.data = 0

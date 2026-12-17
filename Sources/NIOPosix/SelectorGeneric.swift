@@ -108,6 +108,7 @@ struct SelectorEventSet: OptionSet, Equatable, Sendable {
     }
 }
 
+// On Darwin, this relies on EVFILT_EXCEPT being edge-triggered to work around rdar://53656794, see `kevent.setEvent`.
 internal let isEarlyEOFDeliveryWorkingOnThisOS = true
 
 /// This protocol defines the methods that are expected to be found on
