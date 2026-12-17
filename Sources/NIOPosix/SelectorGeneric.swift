@@ -108,13 +108,7 @@ struct SelectorEventSet: OptionSet, Equatable, Sendable {
     }
 }
 
-internal let isEarlyEOFDeliveryWorkingOnThisOS: Bool = {
-    #if canImport(Darwin)
-    return false  // rdar://53656794 , once fixed we need to do an OS version check here.
-    #else
-    return true
-    #endif
-}()
+internal let isEarlyEOFDeliveryWorkingOnThisOS = true
 
 /// This protocol defines the methods that are expected to be found on
 /// `Selector`. While defined as a protocol there is no expectation that any

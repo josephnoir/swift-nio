@@ -644,10 +644,10 @@ class StreamChannelTest: XCTestCase {
         XCTAssertNoThrow(try forEachCrossConnectedStreamChannelPair(forceSeparateEventLoops: true, runTest))
     }
 
-    func testNoSelectorEventsWhenTCPReceiveBufferIsFull() throws {
-        // Regression test for rdar://53656794 on TCP: Darwin clamps EVFILT_EXCEPT's NOTE_LOWAT to the receive buffer
-        // size, so a full receive buffer fires EVFILT_EXCEPT without EV_EOF and the receiving EventLoop spins.
-        try withCrossConnectedTCPChannels(forceSeparateEventLoops: true) { receiver, sender in
+    func testNoSelectorEventsWhenReceiveBufferIsFull() throws {
+        // Regression test for rdar://53656794: Darwin clamps EVFILT_EXCEPT's NOTE_LOWAT to the receive buffer size, so
+        // a full receive buffer fires EVFILT_EXCEPT without EV_EOF and the receiving EventLoop spins.
+        func runTest(receiver: Channel, sender: Channel) throws {
             XCTAssertNoThrow(try receiver.setOption(.autoRead, value: false).wait())
             let receiver = try XCTUnwrap(receiver as? SocketChannel)
             let written = try fillReceiveBuffer(of: receiver, from: sender)
@@ -657,63 +657,38 @@ class StreamChannelTest: XCTestCase {
                 try eventLoop._selector.testsOnly_withUnsafeSelectorFD { fd in
                     try assertNoSelectorChanges(fd: fd, selector: eventLoop._selector)
                 },
-                "unexpected selector event after filling the receive buffer with \(written) bytes"
+                "unexpected selector event after filling the receive buffer of \(receiver) with \(written) bytes"
             )
         }
+        try withCrossConnectedTCPChannels(forceSeparateEventLoops: true, runTest)
+        try withCrossConnectedUnixDomainSocketChannels(forceSeparateEventLoops: true, runTest)
     }
 
-    func testIsEarlyEOFDeliveryWorkingOnThisOSMatchesKernel() throws {
+    func testEarlyEOFIsDeliveredWhenReceiveBufferIsFull() throws {
         #if canImport(Darwin)
-        // NIO may only use EVFILT_EXCEPT for early EOF delivery if the kernel doesn't fire it for a
-        // full receive buffer. If this test fails, update isEarlyEOFDeliveryWorkingOnThisOS for the
-        // current OS version.
-        try withCrossConnectedTCPChannels(forceSeparateEventLoops: true) { receiver, sender in
+        // rdar://53656794: Darwin fires EVFILT_EXCEPT once the receive buffer is full. NIO must neither spin on that
+        // (see testNoSelectorEventsWhenReceiveBufferIsFull) nor miss the EOF that follows.
+        func runTest(receiver: Channel, sender: Channel) throws {
             XCTAssertNoThrow(try receiver.setOption(.autoRead, value: false).wait())
-            let receiver = try XCTUnwrap(receiver as? SocketChannel)
+            let socketChannel = try XCTUnwrap(receiver as? SocketChannel)
+            let written = try fillReceiveBuffer(of: socketChannel, from: sender)
+            XCTAssertNoThrow(try sender.close().wait())
 
-            // Register EVFILT_EXCEPT like the selector does, but in our own kqueue, so this works whether or not NIO
-            // registers it.
-            let kq = try KQueue.kqueue()
-            defer {
-                XCTAssertNoThrow(try Posix.close(descriptor: kq))
+            // autoRead is off, so only early EOF delivery lets the receiver notice that the sender closed.
+            let deadline = NIODeadline.now() + .seconds(10)
+            while receiver.isActive && NIODeadline.now() < deadline {
+                usleep(1000)
             }
-            var registration = kevent()
-            try receiver.socket.withUnsafeHandle { fd in
-                registration.setEvent(
-                    fileDescriptor: fd,
-                    filter: EVFILT_EXCEPT,
-                    flags: UInt16(EV_ADD),
-                    registrationID: .initialRegistrationID
-                )
-            }
-            try KQueue.kevent(kq: kq, changelist: &registration, nchanges: 1, eventlist: nil, nevents: 0, timeout: nil)
-
-            let written = try fillReceiveBuffer(of: receiver, from: sender)
-
-            var event = kevent()
-            var noWait = timespec()
-            let firesWhenFull =
-                try KQueue.kevent(kq: kq, changelist: nil, nchanges: 0, eventlist: &event, nevents: 1, timeout: &noWait)
-                > 0
-            XCTAssertEqual(Int32(event.flags) & EV_EOF, 0, "the connection closed unexpectedly: \(event)")
-            switch (firesWhenFull, isEarlyEOFDeliveryWorkingOnThisOS) {
-            case (true, false), (false, true):
-                break
-            case (true, true):
-                XCTFail(
-                    "EVFILT_EXCEPT fires for a full receive buffer (\(event)) but early EOF delivery is enabled on this OS"
-                )
-            case (false, false):
-                XCTFail(
-                    "rdar://53656794 is fixed on this OS: a full receive buffer (\(written) bytes) no longer "
-                        + "fires EVFILT_EXCEPT. Enable early EOF delivery for this OS version in "
-                        + "isEarlyEOFDeliveryWorkingOnThisOS. "
-                        + "This test can be deleted once it is enabled everywhere"
-                )
-            }
+            XCTAssertFalse(
+                receiver.isActive,
+                "\(receiver) didn't notice the close after receiving \(written) bytes"
+            )
         }
+        try withCrossConnectedTCPChannels(forceSeparateEventLoops: true, runTest)
+        try withCrossConnectedUnixDomainSocketChannels(forceSeparateEventLoops: true, runTest)
         #else
-        throw XCTSkip("EVFILT_EXCEPT is Darwin-only")
+        // Elsewhere, fillReceiveBuffer can leave TCP data in flight, which the FIN can't overtake.
+        throw XCTSkip("rdar://53656794 is Darwin-only")
         #endif
     }
 
@@ -1370,16 +1345,14 @@ private func assertNoSelectorChanges(
     #if canImport(Darwin) || os(FreeBSD)
     var ev: kevent = .init()
     var nothing: timespec = .init()
-    let numberOfEvents = try KQueue.kevent(
-        kq: fd,
-        changelist: nil,
-        nchanges: 0,
-        eventlist: &ev,
-        nevents: 1,
-        timeout: &nothing
-    )
-    guard numberOfEvents == 0 else {
-        throw UnexpectedSelectorChanges(description: "\(ev)")
+    while try KQueue.kevent(kq: fd, changelist: nil, nchanges: 0, eventlist: &ev, nevents: 1, timeout: &nothing) > 0 {
+        // rdar://53656794: a full receive buffer fires EVFILT_EXCEPT without EV_EOF. As NIO registers EVFILT_EXCEPT
+        // edge-triggered, that fires once per arriving data and doesn't spin, so it's fine. Level-triggered would spin.
+        let isEdgeTriggeredExceptWithoutEOF =
+            Int32(ev.filter) == EVFILT_EXCEPT && Int32(ev.flags) & EV_CLEAR != 0 && Int32(ev.flags) & EV_EOF == 0
+        guard isEdgeTriggeredExceptWithoutEOF else {
+            throw UnexpectedSelectorChanges(description: "\(ev)")
+        }
     }
     #elseif os(Linux) || os(Android)
     #if !SWIFTNIO_USE_IO_URING
